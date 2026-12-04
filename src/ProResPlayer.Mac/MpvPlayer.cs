@@ -44,6 +44,12 @@ public sealed class MpvPlayer : IDisposable
 		if (err < 0)
 			throw new InvalidOperationException("mpv_initialize failed: " + LibMpv.Error(err));
 
+		// Properties the UI reads many times a second are pushed by mpv and cached here: a synchronous
+		// get waits for mpv's core, which is busy while seeking, and that stalled the UI (and with it
+		// the drawing mpv was waiting for) during scrubbing.
+		foreach (var (name, format) in Observed)
+			LibMpv.ObserveProperty(_ctx, 0, name, format);
+
 		// The event queue must be drained or it fills up.
 		_eventThread = new Thread(EventLoop) { IsBackground = true, Name = "mpv events" };
 		_eventThread.Start();
@@ -59,12 +65,56 @@ public sealed class MpvPlayer : IDisposable
 			int id = Marshal.ReadInt32(ev);
 			if (id == LibMpv.EventShutdown)
 				break;
+			if (id == LibMpv.EventPropertyChange)
+				OnPropertyChange(Marshal.ReadIntPtr(ev, 16));
 		}
 	}
 
+	private static readonly (string Name, int Format)[] Observed =
+	{
+		("time-pos", LibMpv.FormatDouble), ("duration", LibMpv.FormatDouble),
+		("container-fps", LibMpv.FormatDouble), ("estimated-vf-fps", LibMpv.FormatDouble),
+		("ab-loop-a", LibMpv.FormatString), ("ab-loop-b", LibMpv.FormatString),
+		("pause", LibMpv.FormatFlag), ("seeking", LibMpv.FormatFlag), ("eof-reached", LibMpv.FormatFlag),
+		("path", LibMpv.FormatString), ("video-params/dw", LibMpv.FormatString),
+	};
+
+	// name -> value as mpv's string form, or null when unavailable
+	private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> _cache = new();
+
+	private void OnPropertyChange(IntPtr prop)
+	{
+		if (prop == IntPtr.Zero)
+			return;
+		string? name = Marshal.PtrToStringUTF8(Marshal.ReadIntPtr(prop, 0));
+		if (name == null)
+			return;
+		int format = Marshal.ReadInt32(prop, 8);
+		IntPtr data = Marshal.ReadIntPtr(prop, 16);
+		string? value = null;
+		if (data != IntPtr.Zero)
+		{
+			value = format switch
+			{
+				LibMpv.FormatDouble => BitConverter.Int64BitsToDouble(Marshal.ReadInt64(data)).ToString("R", CultureInfo.InvariantCulture),
+				LibMpv.FormatFlag => Marshal.ReadInt32(data) != 0 ? "yes" : "no",
+				LibMpv.FormatString => Marshal.PtrToStringUTF8(Marshal.ReadIntPtr(data)),
+				_ => null,
+			};
+		}
+		_cache[name] = value;
+	}	// MPV_EVENT_PLAYBACK_RESTART: a seek has finished
+
 	public int SetOption(string name, string value) => LibMpv.SetOptionString(_ctx, name, value);
 
-	public int Set(string name, string value) => LibMpv.SetPropertyString(_ctx, name, value);
+	public int Set(string name, string value)
+	{
+		int r = LibMpv.SetPropertyString(_ctx, name, value);
+		// Reads right after a set must see it, before mpv's change notification arrives.
+		if (r >= 0 && Observed.Any(o => o.Name == name))
+			_cache[name] = value;
+		return r;
+	}
 
 	public int Set(string name, double value) => Set(name, value.ToString("R", CultureInfo.InvariantCulture));
 
@@ -72,6 +122,8 @@ public sealed class MpvPlayer : IDisposable
 	{
 		if (_ctx == IntPtr.Zero)
 			return null;
+		if (_cache.TryGetValue(name, out string? cached))
+			return cached;
 		IntPtr p = LibMpv.GetPropertyString(_ctx, name);
 		if (p == IntPtr.Zero)
 			return null;
@@ -103,7 +155,30 @@ public sealed class MpvPlayer : IDisposable
 
 	// ---- convenience -------------------------------------------------------------------------
 
-	public void Load(string path) => Command("loadfile", path, "replace");
+	/// <summary>Like <see cref="Command"/> but returns at once (seeks must not wait for a busy core).</summary>
+	public int CommandAsync(params string[] args)
+	{
+		var ptrs = new IntPtr[args.Length + 1];
+		try
+		{
+			for (int i = 0; i < args.Length; i++)
+				ptrs[i] = Marshal.StringToCoTaskMemUTF8(args[i]);
+			return LibMpv.CommandAsync(_ctx, 0, ptrs);
+		}
+		finally
+		{
+			for (int i = 0; i < args.Length; i++)
+				Marshal.FreeCoTaskMem(ptrs[i]);
+		}
+	}
+
+	public void Load(string path)
+	{
+		// The cached values belong to the previous file.
+		foreach (var key in new[] { "path", "video-params/dw", "duration", "time-pos" })
+			_cache[key] = null;
+		Command("loadfile", path, "replace");
+	}
 
 	public bool HasFile => !string.IsNullOrEmpty(Get("path"));
 
@@ -121,12 +196,12 @@ public sealed class MpvPlayer : IDisposable
 
 	public double Fps => GetDouble("container-fps") ?? GetDouble("estimated-vf-fps") ?? 0;
 
-	public void SeekAbsolute(double seconds) => Command("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "absolute+exact");
+	public void SeekAbsolute(double seconds) => CommandAsync("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "absolute+exact");
 
 	/// <summary>Fast seek for scrubbing: keyframe-only (every frame for ProRes, nearest GOP start for H.264).</summary>
-	public void SeekScrub(double seconds) => Command("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "absolute+keyframes");
+	public void SeekScrub(double seconds) => CommandAsync("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "absolute+keyframes");
 
-	public void SeekRelative(double seconds) => Command("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "relative+exact");
+	public void SeekRelative(double seconds) => CommandAsync("seek", seconds.ToString("R", CultureInfo.InvariantCulture), "relative+exact");
 
 	/// <summary>Writes the current frame at source resolution (no OSD) to a PNG. Synchronous.</summary>
 	public bool Screenshot(string path, bool highBitDepth = true)

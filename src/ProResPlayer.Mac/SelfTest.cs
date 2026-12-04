@@ -199,6 +199,62 @@ internal static class SelfTest
 		log($"[shot] {name} ({h.HandleDescriptor} #{num}) exists={File.Exists(path)}");
 	}
 
+	/// <summary>
+	/// <c>ProResPlayer --scrubtest &lt;outDir&gt; &lt;clip&gt;...</c>: drags across each clip like a fast scrub (a new target
+	/// every 16 ms, back and forth over the whole clip every 2 s) and reports how many distinct frames got on
+	/// screen per second, then how long it takes after letting go until the exact frame is shown.
+	/// </summary>
+	public static async Task RunScrub(MainWindow w, string[] args)
+	{
+		string outDir = args[0];
+		Directory.CreateDirectory(outDir);
+		var log = new StringBuilder();
+		void Log(string s) { log.AppendLine(s); Console.WriteLine(s); }
+		var p = w.PlayerA;
+		try
+		{
+			for (int i = 0; i < 100 && !w.View.IsReady; i++)
+				await Task.Delay(50);
+			foreach (string clip in args.Skip(1))
+			{
+				foreach (string hw in new[] { "auto-safe", "no" })
+				{
+					await Load(w, clip);
+					w.SetBackground(clip.Contains("4444") ? "checker" : "black");
+					p.Set("hwdec", hw);
+					await Task.Delay(500);
+					double dur = p.Duration, fps = p.Fps;
+
+					long n0 = w.View.NewFrames;
+					var sw = Stopwatch.StartNew();
+					while (sw.Elapsed.TotalSeconds < 4)
+					{
+						double phase = sw.Elapsed.TotalSeconds / 2 % 1;	// 0..1 every 2 s
+						double t = (phase < 0.5 ? phase * 2 : 2 - phase * 2) * dur * 0.98;
+						p.SeekScrub(t);
+						await Task.Delay(16);
+					}
+					double shown = (w.View.NewFrames - n0) / sw.Elapsed.TotalSeconds;
+
+					// Let go at 37 %: exact seek, then wait for that frame on screen.
+					long target = (long)Math.Round(dur * 0.37 * fps);
+					long n1 = w.View.NewFrames;
+					var st = Stopwatch.StartNew();
+					p.SeekAbsolute(MainWindow.FrameTime(target, fps));
+					while (st.ElapsedMilliseconds < 5000 && !((long)Math.Round(p.Time * fps) == target && w.View.NewFrames > n1 && p.Get("seeking") == "no"))
+						await Task.Delay(2);
+					Log($"[scrub] {Path.GetFileName(clip),-28} hwdec={hw,-9}  shown {shown,5:0.0} frames/s   settle {st.ElapsedMilliseconds,4} ms  (decoder {p.Get("hwdec-current")})");
+				}
+			}
+		}
+		catch (Exception ex)
+		{
+			Log("ERROR " + ex);
+		}
+		File.WriteAllText(Path.Combine(outDir, "scrubtest.txt"), log.ToString());
+		w.Close();
+	}
+
 	private static long Long(string? s) => long.TryParse(s, out long v) ? v : 0;
 
 	private static async Task Load(MainWindow w, string path)

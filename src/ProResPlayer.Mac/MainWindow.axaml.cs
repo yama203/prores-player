@@ -117,7 +117,10 @@ public partial class MainWindow : Window
 
 		string[] files = args.Where(a => !a.StartsWith("--")).ToArray();
 		int st = Array.IndexOf(args, "--selftest");
-		if (st >= 0)
+		int sc = Array.IndexOf(args, "--scrubtest");
+		if (sc >= 0)
+			Opened += async (_, _) => await SelfTest.RunScrub(this, args.Skip(sc + 1).ToArray());
+		else if (st >= 0)
 			Opened += async (_, _) => await SelfTest.Run(this, args.Skip(st + 1).ToArray());
 		else
 		{

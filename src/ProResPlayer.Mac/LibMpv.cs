@@ -86,6 +86,17 @@ internal static unsafe partial class LibMpv
 	[LibraryImport(Lib, EntryPoint = "mpv_command")]
 	public static partial int Command(IntPtr ctx, IntPtr[] args);
 
+	[LibraryImport(Lib, EntryPoint = "mpv_command_async")]
+	public static partial int CommandAsync(IntPtr ctx, ulong replyUserdata, IntPtr[] args);
+
+	[LibraryImport(Lib, EntryPoint = "mpv_observe_property", StringMarshalling = StringMarshalling.Utf8)]
+	public static partial int ObserveProperty(IntPtr ctx, ulong replyUserdata, string name, int format);
+
+	public const int FormatString = 1;
+	public const int FormatFlag = 3;
+	public const int FormatDouble = 5;
+	public const int EventPropertyChange = 22;
+
 	[LibraryImport(Lib, EntryPoint = "mpv_free")]
 	public static partial void Free(IntPtr data);
 
